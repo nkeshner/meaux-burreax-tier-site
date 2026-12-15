@@ -90,34 +90,63 @@ function weekRangeLabel(weeks) {
   return first === last ? `Week ${first}` : `Weeks ${first}\u2013${last}`;
 }
 
-// Average table for the currently selected metric. Averages only "real"
-// (actually recorded) values for each manager — carried-forward filler
-// weeks aren't counted, so a long gap doesn't drag or pad anyone's average.
-// Ranking sorts ascending (1 is best); Playoff Odds sorts descending
-// (100% is best).
-function renderPowerAverageTable(averageEl, rankingData, mode) {
+// Latest recorded value for one manager/metric (the last "real" week, so
+// carried-forward filler weeks don't count) plus the change since the
+// previous recorded week. A positive change always means "better": a lower
+// rank number, or higher playoff odds.
+function latestWithChange(series, weeks, isRankMode) {
+  const recorded = series.map((entry, index) => ({ ...entry, week: weeks[index] })).filter(entry => entry.real);
+  if (recorded.length === 0) return null;
+  const last = recorded.at(-1);
+  const prev = recorded.at(-2) ?? null;
+  const change = prev ? (isRankMode ? prev.value - last.value : last.value - prev.value) : null;
+  return { value: last.value, week: last.week, change, prevWeek: prev?.week ?? null };
+}
+
+// The side panel: one clickable photo per manager with their latest value
+// (and week-over-week change) beside it. Rows are sorted best to worst by
+// that latest value. Clicking a photo is handled in initPowerRankings, which
+// owns the selection state shared by every year's chart.
+function renderPowerRoster({ rosterEl, weeks, rankingData, mode, assetPrefix = '../assets/' }) {
   const isRankMode = mode === 'rank';
-  const standings = rankingData
-    .map(({ name, rank, odds }) => {
-      const known = (isRankMode ? rank : odds).filter(entry => entry.real).map(entry => entry.value);
-      const average = known.length ? known.reduce((sum, value) => sum + value, 0) / known.length : null;
-      return { name, average };
-    })
-    .filter(entry => entry.average != null)
-    .sort((a, b) => (isRankMode ? a.average - b.average : b.average - a.average) || a.name.localeCompare(b.name));
+  const rows = rankingData
+    .map(({ name, rank, odds }) => ({ name, ...latestWithChange(isRankMode ? rank : odds, weeks, isRankMode) }))
+    .filter(row => row.value != null)
+    .sort((a, b) => (isRankMode ? a.value - b.value : b.value - a.value) || a.name.localeCompare(b.name));
+  const latestWeek = rows.length ? Math.max(...rows.map(row => row.week)) : weeks.at(-1);
 
-  const formatValue = isRankMode ? value => value.toFixed(2) : value => `${value.toFixed(1)}%`;
-  const valueLabel = isRankMode ? 'Avg.' : 'Avg. Odds';
+  const item = row => {
+    const color = managerColors[row.name] ?? '#94a3b8';
+    const image = profileImages[row.name];
+    let delta = '<span class="roster-delta"></span>';
+    if (row.change != null) {
+      const rounded = Math.round(row.change);
+      const direction = rounded > 0 ? 'up' : rounded < 0 ? 'down' : 'flat';
+      const symbol = rounded > 0 ? `\u25B2${rounded}` : rounded < 0 ? `\u25BC${Math.abs(rounded)}` : '\u2013';
+      delta = `<span class="roster-delta roster-delta--${direction}" title="Change since week ${row.prevWeek}">${symbol}</span>`;
+    }
+    const value = isRankMode ? `#${row.value}` : `${Math.round(row.value)}%`;
+    return `<button type="button" class="roster-item" data-manager="${row.name}" aria-pressed="false" style="--member-color:${color}">
+      ${image ? `<img class="roster-avatar" src="${assetPrefix}profiles/${image}" alt="">` : '<span class="roster-avatar"></span>'}
+      <span class="roster-name">${row.name}</span>${delta}<span class="roster-value">${value}</span>
+    </button>`;
+  };
 
-  averageEl.innerHTML = `<div class="standings-table" role="table" aria-label="Average ${isRankMode ? 'placement' : 'playoff odds'} standings"><div class="standings-head" role="row"><span role="columnheader">#</span><span role="columnheader">Member</span><span role="columnheader">${valueLabel}</span></div>${standings.map(({ name, average }, index) => `<div class="standing-row standing-${index + 1}" role="row"><span class="standing-number" role="cell">${index + 1}</span><strong role="rowheader">${name}</strong><span role="cell">${formatValue(average)}</span></div>`).join('')}</div>`;
+  rosterEl.innerHTML = `<div class="power-roster-head">
+      <h3>${isRankMode ? 'Latest ranking' : 'Latest odds'}</h3>
+      <span class="power-roster-sub">Week ${latestWeek}</span>
+      <button type="button" class="roster-clear" hidden>Show all</button>
+    </div>
+    <p class="power-roster-hint">Click a photo to isolate a line.</p>
+    <div class="roster-list">${rows.map(item).join('')}</div>`;
 }
 
 // Draws one year's chart for the given `mode` ('rank' or 'odds') and its
-// paired average table. Rank mode keeps the original 1..N axis (no tick
+// chart. Rank mode keeps the original 1..N axis (no tick
 // labels, just gridlines — a manager's own line + name is the reference).
 // Odds mode uses a fixed 0-100% axis with tick labels, since unlike rank
 // there's no fixed count of positions to imply gridlines from.
-function renderPowerChart({ chartEl, averageEl, weeks, rankingData, mode, title, description, assetPrefix = '../assets/' }) {
+function renderPowerChart({ chartEl, weeks, rankingData, mode, title, description, assetPrefix = '../assets/' }) {
   const isRankMode = mode === 'rank';
   const rankCount = rankingData.length;
   // Odds mode draws "0%"-"100%" tick labels just left of the plot, so it gets a
@@ -176,21 +205,6 @@ function renderPowerChart({ chartEl, averageEl, weeks, rankingData, mode, title,
     series.addEventListener('focus', () => setHighlight(true));
     series.addEventListener('blur', () => setHighlight(false));
   });
-
-  if (averageEl) {
-    renderPowerAverageTable(averageEl, rankingData, mode);
-    const averagePanel = averageEl.closest('.ranking-average');
-    if (averagePanel) {
-      const alignStandings = () => {
-        const svgHeight = chartEl.querySelector('svg').getBoundingClientRect().height;
-        averagePanel.style.setProperty('--chart-height', `${svgHeight}px`);
-        averagePanel.style.setProperty('--chart-top', `${svgHeight * top / height}px`);
-        averagePanel.style.setProperty('--chart-step', `${svgHeight * (height - top - bottom) / height / (rankCount - 1 || 1)}px`);
-      };
-      new ResizeObserver(alignStandings).observe(chartEl);
-      alignStandings();
-    }
-  }
 }
 
 function initPowerRankings() {
@@ -202,6 +216,9 @@ function initPowerRankings() {
     .then(rows => {
       const yearData = buildYearData(rows);
       let mode = 'rank';
+      // Managers whose lines are isolated. Empty means "show everyone".
+      // Shared by every year's chart, and kept when the metric is toggled.
+      const selected = new Set();
 
       stackEl.innerHTML = yearData.map(({ year, weeks }) => `
         <div class="chart-block">
@@ -211,18 +228,33 @@ function initPowerRankings() {
           </div>
           <div class="ranking-layout">
             <div id="power-chart-${year}" class="ranking-chart" aria-live="polite" aria-labelledby="power-title-${year}"></div>
-            <section class="ranking-average" aria-labelledby="power-average-title-${year}">
-              <h3 id="power-average-title-${year}">Average placement</h3>
-              <div id="power-average-table-${year}"></div>
-            </section>
+            <section id="power-roster-${year}" class="power-roster" aria-label="${year} managers"></section>
           </div>
         </div>`).join('');
+
+      // Hides every line that isn't selected, keeps selected lines
+      // highlighted (with name, photo and values showing), and syncs the
+      // roster buttons. Called after any render and after any click.
+      function applySelection() {
+        const hasSelection = selected.size > 0;
+        stackEl.querySelectorAll('.chart-series').forEach(series => {
+          const isSelected = selected.has(series.dataset.manager);
+          series.toggleAttribute('hidden', hasSelection && !isSelected);
+          series.classList.toggle('is-selected', isSelected);
+        });
+        stackEl.querySelectorAll('.roster-item').forEach(button => {
+          const isSelected = selected.has(button.dataset.manager);
+          button.classList.toggle('is-active', isSelected);
+          button.setAttribute('aria-pressed', String(isSelected));
+        });
+        stackEl.querySelectorAll('.power-roster').forEach(roster => roster.classList.toggle('has-selection', hasSelection));
+        stackEl.querySelectorAll('.roster-clear').forEach(button => { button.hidden = !hasSelection; });
+      }
 
       function renderAll() {
         yearData.forEach(({ year, weeks, rankingData }) => {
           renderPowerChart({
             chartEl: document.getElementById(`power-chart-${year}`),
-            averageEl: document.getElementById(`power-average-table-${year}`),
             weeks,
             rankingData,
             mode,
@@ -233,12 +265,26 @@ function initPowerRankings() {
               ? `Line chart showing each manager's ESPN power ranking, where 1 is the highest position, for each week of the ${year} season.`
               : `Line chart showing each manager's ESPN-estimated playoff odds, as a percentage, for each week of the ${year} season.`,
           });
-          const headingEl = document.getElementById(`power-average-title-${year}`);
-          if (headingEl) headingEl.textContent = mode === 'rank' ? 'Average placement' : 'Average playoff odds';
+          renderPowerRoster({ rosterEl: document.getElementById(`power-roster-${year}`), weeks, rankingData, mode });
         });
+        applySelection();
       }
 
       renderAll();
+
+      stackEl.addEventListener('click', event => {
+        const item = event.target.closest('.roster-item');
+        if (item) {
+          const name = item.dataset.manager;
+          if (selected.has(name)) selected.delete(name); else selected.add(name);
+          applySelection();
+          return;
+        }
+        if (event.target.closest('.roster-clear')) {
+          selected.clear();
+          applySelection();
+        }
+      });
 
       if (modeButtonsEl) {
         modeButtonsEl.addEventListener('click', event => {
